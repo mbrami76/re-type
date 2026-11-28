@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Michele Brami
 
 //! Settings window (REQ-FUNC-002, REQ-FUNC-003, REQ-FUNC-004, REQ-FUNC-005, REQ-FUNC-006,
-//! REQ-FUNC-007, REQ-FUNC-008).
+//! REQ-FUNC-007, REQ-FUNC-008, REQ-FUNC-009).
 //!
 //! Standard Win32 controls on tab pages. Nothing has a fixed position: every text is measured
 //! with the window's font and DPI, wrapped to the available width, and the controls are laid out
@@ -107,6 +107,20 @@ const ID_TFIND: i32 = 2037;
 const ID_TSTATUS: i32 = 2038;
 const ID_TPATTERN: i32 = 2039;
 const ID_THELP: i32 = 2044;
+const ID_RLIST: i32 = 2080;
+const ID_RADD: i32 = 2081;
+const ID_RREMOVE: i32 = 2082;
+const ID_RUP: i32 = 2083;
+const ID_RDOWN: i32 = 2084;
+const ID_RTITLE: i32 = 2085;
+const ID_RFILL: i32 = 2086;
+const ID_RENABLED: i32 = 2087;
+const ID_RMODE: i32 = 2088;
+const ID_RLAYOUT: i32 = 2089;
+const ID_RFALLBACK: i32 = 2090;
+const ID_RNOTE: i32 = 2091;
+const ID_RDELAY: i32 = 2092;
+const ID_RDELAY_NOTE: i32 = 2093;
 // Texts with access keys (the letter after & is the Alt shortcut). Within one page the letters
 // differ from each other and from the footer buttons (S, C).
 const T_HOTKEY: &str = "&Hotkey";
@@ -145,6 +159,15 @@ const T_TNAME: &str = "&Name";
 const T_TENABLED: &str = "Ena&bled";
 const T_TPATTERN: &str = "&Pattern (typed as written; {tokens} are keys)";
 const T_THELP: &str = "Pattern tokens";
+const T_RLIST: &str = "Appl&ications";
+const T_RUP: &str = "Move &up";
+const T_RDOWN: &str = "Move do&wn";
+const T_RTITLE: &str = "Window &title (* any text, ? one character)";
+const T_RFILL: &str = "&Fill from an open window";
+const T_RMODE: &str = "Input &mode";
+const T_RLAYOUT: &str = "&Keyboard layout of the remote computer";
+const T_RFALLBACK: &str = "Characters &not on that layout";
+const T_RDELAY: &str = "Wait before the &pasted text is cleared (ms)";
 const T_SAVE: &str = "&Save and apply";
 const T_CLOSE: &str = "&Close";
 const CHECK_HINT: &str = "Hotkey check: not run yet. Choose \"Check hotkey\" to test the combination.";
@@ -187,6 +210,7 @@ enum Page {
     Appearance,
     Startup,
     Templates,
+    Input,
     Help,
     About,
 }
@@ -199,6 +223,7 @@ const PAGES: &[(Page, &str)] =
     (Page::Appearance, "Appearance"),
     (Page::Startup, "Startup"),
     (Page::Templates, "Templates"),
+    (Page::Input, "Input modes"),
     (Page::Help, "Help"),
     (Page::About, "About"),
 ];
@@ -215,12 +240,16 @@ struct State {
     /// Smallest client size that shows everything, in pixels at the current DPI.
     min_client: (i32, i32),
     sel: Option<usize>,
+    /// Selected entry of the input mode list.
+    rsel: Option<usize>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static LANGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LAST_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Layout identifiers of the layout drop-down, in order; "" is the window's own layout.
+    static RLAYOUTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -592,6 +621,52 @@ fn layout_page(m: &Metrics, page: Page, hwnd: HWND, width: i32, height: i32, dry
             }
             min_h
         }
+        Page::Input => {
+            let pad = m.dp(12);
+            let gap = m.dp(12);
+            let usable = (width - 2 * pad).max(m.dp(300));
+            let list_w = (usable * 30 / 100).clamp(m.dp(150), m.dp(240));
+            let btn_h = m.line_height() + m.dp(12);
+            let list_label_h = m.line_height() + m.dp(3);
+            let buttons_h = 2 * btn_h + m.dp(8);
+            let list_h = (height - 2 * pad - buttons_h - m.dp(8) - list_label_h).max(m.dp(120));
+            let put = |id: i32, x: i32, y: i32, w: i32, h: i32| {
+                if !dry {
+                    // SAFETY: moves a child control of the page.
+                    unsafe {
+                        let c = GetDlgItem(hwnd, id);
+                        if !c.is_null() {
+                            SetWindowPos(c, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+            };
+            put(ID_RLIST + LBL, pad, pad, list_w, m.line_height());
+            put(ID_RLIST, pad, pad + list_label_h, list_w, list_h);
+            let half = (list_w - m.dp(8)) / 2;
+            let by = pad + list_label_h + list_h + m.dp(8);
+            put(ID_RADD, pad, by, half, btn_h);
+            put(ID_RREMOVE, pad + half + m.dp(8), by, half, btn_h);
+            put(ID_RUP, pad, by + btn_h + m.dp(8), half, btn_h);
+            put(ID_RDOWN, pad + half + m.dp(8), by + btn_h + m.dp(8), half, btn_h);
+            let dx = pad + list_w + gap;
+            let dw = (width - dx - pad).max(m.dp(200));
+            let mut f = Flow::new(m, hwnd, width, &[], dry);
+            f.x = dx;
+            f.w = dw;
+            f.stacked = true;
+            f.row(ID_RTITLE, 520, None);
+            f.row(ID_RFILL, 520, None);
+            f.check(ID_RENABLED);
+            f.row(ID_RMODE, 340, None);
+            f.row(ID_RLAYOUT, 340, None);
+            f.row(ID_RFALLBACK, 340, None);
+            f.note(ID_RNOTE, false);
+            f.gap(4);
+            f.row(ID_RDELAY, 110, None);
+            f.note(ID_RDELAY_NOTE, false);
+            f.height().max(by + buttons_h + pad)
+        }
         Page::Templates => {
             let pad = m.dp(12);
             let gap = m.dp(12);
@@ -857,6 +932,48 @@ together with start at sign-in the prompt appears at every sign-in. The consent 
             );
             richhelp::fill(h);
         }
+        Page::Input => {
+            label(p, ID_RLIST, T_RLIST);
+            create(p, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32, WS_EX_CLIENTEDGE, ID_RLIST);
+            button(p, ID_RADD, T_ADD);
+            button(p, ID_RREMOVE, T_REMOVE);
+            button(p, ID_RUP, T_RUP);
+            button(p, ID_RDOWN, T_RDOWN);
+            label(p, ID_RTITLE, T_RTITLE);
+            edit(p, ID_RTITLE, false);
+            label(p, ID_RFILL, T_RFILL);
+            combo(p, ID_RFILL, &[crate::i18n::tr("(choose a window)")]);
+            check(p, ID_RENABLED, T_TENABLED);
+            label(p, ID_RMODE, T_RMODE);
+            combo(
+                p,
+                ID_RMODE,
+                &[crate::i18n::tr("Unicode characters (default)"), crate::i18n::tr("Real key presses (scancodes)"), crate::i18n::tr("Paste (Ctrl+V)")],
+            );
+            label(p, ID_RLAYOUT, T_RLAYOUT);
+            let mut ids = vec![String::new()];
+            let mut names = vec![crate::i18n::tr("The layout of the window (this computer)")];
+            for (id, en) in crate::inputmode::COMMON_LAYOUTS {
+                ids.push((*id).to_string());
+                names.push(format!("{} ({id})", super::layout_name(id).unwrap_or_else(|| (*en).to_string())));
+            }
+            combo(p, ID_RLAYOUT, &names);
+            RLAYOUTS.with(|l| *l.borrow_mut() = ids);
+            label(p, ID_RFALLBACK, T_RFALLBACK);
+            combo(p, ID_RFALLBACK, &[crate::i18n::tr("Send them as Unicode characters"), crate::i18n::tr("Paste them")]);
+            note(
+                p,
+                ID_RNOTE,
+                &crate::i18n::tr("Some programs, such as remote desktop clients in a web browser, ignore typed Unicode characters. For a window whose title matches an entry, Re:Type uses the entry's mode instead; the first enabled entry that matches wins, other windows keep Unicode. Real key presses need the keyboard layout of the computer that finally receives the keys: in a remote session choose the layout of the remote computer. Paste puts the text on the clipboard for a moment."),
+            );
+            label(p, ID_RDELAY, T_RDELAY);
+            edit(p, ID_RDELAY, true);
+            note(
+                p,
+                ID_RDELAY_NOTE,
+                &crate::i18n::tr("Applies to every entry that pastes: after Ctrl+V the text stays on the clipboard this long, then the clipboard is emptied. Raise it if the program pastes nothing. 100 to 5000."),
+            );
+        }
         Page::Templates => {
             label(p, ID_LIST, T_LIST);
             create(p, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32, WS_EX_CLIENTEDGE, ID_LIST);
@@ -939,6 +1056,7 @@ fn fill(hwnd: HWND, cfg: &Config) {
     pick_controls(hwnd, cfg.pick_enabled);
     set_check(hwnd, ID_AUTOSTART, cfg.start_at_logon);
     set_check(hwnd, ID_ELEV, cfg.elevated);
+    set_text(hwnd, ID_RDELAY, &cfg.paste_clear_delay_ms.to_string());
     refresh_state(hwnd);
 }
 
@@ -1115,7 +1233,129 @@ fn read_general(hwnd: HWND, cfg: &mut Config) -> Result<(), String> {
     cfg.pick_hotkey = hotkey::to_english(&get_text(hwnd, ID_PICK_HK)).to_lowercase();
     cfg.start_at_logon = get_check(hwnd, ID_AUTOSTART);
     cfg.elevated = get_check(hwnd, ID_ELEV);
+    cfg.paste_clear_delay_ms = number(hwnd, ID_RDELAY, "Wait before the pasted text is cleared", crate::inputmode::PASTE_CLEAR_DELAY_RANGE)?;
     Ok(())
+}
+
+/// The input mode page: a list of known applications, each with its mode (REQ-FUNC-009).
+mod rules {
+    use super::*;
+    use crate::inputmode::{Fallback, InputMode, InputRule};
+
+    pub fn refresh_list(hwnd: HWND, cfg: &Config, sel: Option<usize>) {
+        // SAFETY: plain messages with NUL-terminated strings.
+        unsafe {
+            let list = item(hwnd, ID_RLIST);
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            for r in &cfg.input_rules {
+                let mode = match r.mode {
+                    InputMode::Unicode => crate::i18n::tr("Unicode"),
+                    InputMode::Scancode => crate::i18n::tr("Keys"),
+                    InputMode::Paste => crate::i18n::tr("Paste"),
+                };
+                let line = format!("{} {} ({mode})", if r.enabled { "[x]" } else { "[ ]" }, r.title);
+                SendMessageW(list, LB_ADDSTRING, 0, wide(&line).as_ptr() as LPARAM);
+            }
+            SendMessageW(list, LB_SETCURSEL, sel.unwrap_or(usize::MAX), 0);
+        }
+        load_detail(hwnd, cfg, sel);
+    }
+
+    fn layout_index(hwnd: HWND, id: &str) -> usize {
+        if let Some(i) = RLAYOUTS.with(|l| l.borrow().iter().position(|x| x.eq_ignore_ascii_case(id))) {
+            return i;
+        }
+        // a layout from the settings file that is not in the list: add it
+        let name = format!("{} ({id})", super::super::layout_name(id).unwrap_or_else(|| crate::i18n::tr("Keyboard layout")));
+        // SAFETY: plain message with a NUL-terminated string.
+        unsafe { SendMessageW(item(hwnd, ID_RLAYOUT), CB_ADDSTRING, 0, wide(&name).as_ptr() as LPARAM) };
+        RLAYOUTS.with(|l| {
+            l.borrow_mut().push(id.to_string());
+            l.borrow().len() - 1
+        })
+    }
+
+    pub fn load_detail(hwnd: HWND, cfg: &Config, sel: Option<usize>) {
+        let r = sel.and_then(|i| cfg.input_rules.get(i)).cloned().unwrap_or_else(|| InputRule { enabled: false, ..InputRule::default() });
+        set_text(hwnd, ID_RTITLE, &r.title);
+        set_check(hwnd, ID_RENABLED, r.enabled);
+        combo_select(hwnd, ID_RMODE, InputMode::ALL.iter().position(|m| *m == r.mode).unwrap_or(0));
+        let li = layout_index(hwnd, &r.layout);
+        combo_select(hwnd, ID_RLAYOUT, li);
+        combo_select(hwnd, ID_RFALLBACK, Fallback::ALL.iter().position(|m| *m == r.fallback).unwrap_or(0));
+        combo_select(hwnd, ID_RFILL, 0);
+        for id in [ID_RTITLE, ID_RFILL, ID_RENABLED, ID_RMODE, ID_RREMOVE, ID_RUP, ID_RDOWN] {
+            enable(hwnd, id, sel.is_some());
+        }
+        mode_controls(hwnd, sel.is_some());
+    }
+
+    /// Layout and fallback apply to real key presses only.
+    pub fn mode_controls(hwnd: HWND, selected: bool) {
+        let keys = InputMode::ALL[combo_index(hwnd, ID_RMODE).min(InputMode::ALL.len() - 1)] == InputMode::Scancode;
+        for id in [ID_RLAYOUT, ID_RFALLBACK] {
+            enable(hwnd, id, selected && keys);
+        }
+    }
+
+    /// Copies the detail controls back into the selected entry.
+    pub fn commit_detail(hwnd: HWND, cfg: &mut Config, sel: Option<usize>) {
+        if let Some(r) = sel.and_then(|i| cfg.input_rules.get_mut(i)) {
+            r.title = get_text(hwnd, ID_RTITLE).trim().to_string();
+            r.enabled = get_check(hwnd, ID_RENABLED);
+            r.mode = InputMode::ALL[combo_index(hwnd, ID_RMODE).min(InputMode::ALL.len() - 1)];
+            r.layout = RLAYOUTS.with(|l| l.borrow().get(combo_index(hwnd, ID_RLAYOUT)).cloned()).unwrap_or_default();
+            r.fallback = Fallback::ALL[combo_index(hwnd, ID_RFALLBACK).min(Fallback::ALL.len() - 1)];
+        }
+    }
+
+    /// Fills the "Fill from an open window" list with the titles of the open windows.
+    pub fn refresh_windows(hwnd: HWND) {
+        // SAFETY: plain messages with NUL-terminated strings.
+        unsafe {
+            let c = item(hwnd, ID_RFILL);
+            SendMessageW(c, CB_RESETCONTENT, 0, 0);
+            SendMessageW(c, CB_ADDSTRING, 0, wide(&crate::i18n::tr("(choose a window)")).as_ptr() as LPARAM);
+            for t in super::super::foreground::open_window_titles() {
+                SendMessageW(c, CB_ADDSTRING, 0, wide(&t).as_ptr() as LPARAM);
+            }
+            SendMessageW(c, CB_SETCURSEL, 0, 0);
+        }
+    }
+
+    /// Takes the chosen window title into the title field.
+    pub fn take_window(hwnd: HWND) {
+        let c = item(hwnd, ID_RFILL);
+        // SAFETY: plain messages; the buffer has the length the control reports plus one.
+        unsafe {
+            let i = SendMessageW(c, CB_GETCURSEL, 0, 0);
+            if i <= 0 {
+                return;
+            }
+            let n = SendMessageW(c, CB_GETLBTEXTLEN, i as usize, 0);
+            if n <= 0 {
+                return;
+            }
+            let mut buf = vec![0u16; n as usize + 1];
+            let got = SendMessageW(c, CB_GETLBTEXT, i as usize, buf.as_mut_ptr() as LPARAM);
+            if got > 0 {
+                set_text(hwnd, ID_RTITLE, &String::from_utf16_lossy(&buf[..got as usize]));
+            }
+        }
+    }
+
+    /// Applies an edit of the list (add, remove, move) and shows the result.
+    pub fn edit(hwnd: HWND, f: impl FnOnce(&mut Vec<InputRule>, Option<usize>) -> Option<usize>) {
+        if let Some((mut cfg, old)) = with_state(|s| (s.cfg.clone(), s.rsel)) {
+            commit_detail(hwnd, &mut cfg, old);
+            let new = f(&mut cfg.input_rules, old);
+            with_state(|s| {
+                s.cfg = cfg.clone();
+                s.rsel = new;
+            });
+            refresh_list(hwnd, &cfg, new);
+        }
+    }
 }
 
 mod templates {
@@ -1254,6 +1494,8 @@ fn save(hwnd: HWND) {
     {
         let sel = with_state(|s| s.sel).flatten();
         templates::commit_detail(hwnd, &mut cfg, sel);
+        let rsel = with_state(|s| s.rsel).flatten();
+        rules::commit_detail(hwnd, &mut cfg, rsel);
     }
     let was_elevated_option = cfg.elevated;
     if let Err(e) = read_general(hwnd, &mut cfg) {
@@ -1295,6 +1537,8 @@ fn save(hwnd: HWND) {
             {
                 let sel = with_state(|s| s.sel).flatten();
                 templates::refresh_list(hwnd, &cfg, sel);
+                let rsel = with_state(|s| s.rsel).flatten();
+                rules::refresh_list(hwnd, &cfg, rsel);
             }
             if failed.is_empty() {
                 set_status(hwnd, ID_FOOTER, &crate::i18n::tr("Saved and applied."));
@@ -1379,6 +1623,41 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                 templates::refresh_list(hwnd, &cfg, new);
             }
         }
+        (ID_RLIST, 1 /* LBN_SELCHANGE */) => {
+            // SAFETY: plain message.
+            let new = usize::try_from(unsafe { SendMessageW(item(hwnd, ID_RLIST), LB_GETCURSEL, 0, 0) }).ok();
+            rules::edit(hwnd, |_, _| new);
+        }
+        (ID_RADD, 0) => rules::edit(hwnd, |list, old| {
+            if list.len() >= crate::inputmode::MAX_RULES {
+                return old;
+            }
+            list.push(crate::inputmode::InputRule::default());
+            Some(list.len() - 1)
+        }),
+        (ID_RREMOVE, 0) => rules::edit(hwnd, |list, old| {
+            if let Some(i) = old.filter(|i| *i < list.len()) {
+                list.remove(i);
+            }
+            None
+        }),
+        (ID_RUP, 0) => rules::edit(hwnd, |list, old| match old {
+            Some(i) if i > 0 && i < list.len() => {
+                list.swap(i, i - 1);
+                Some(i - 1)
+            }
+            o => o,
+        }),
+        (ID_RDOWN, 0) => rules::edit(hwnd, |list, old| match old {
+            Some(i) if i + 1 < list.len() => {
+                list.swap(i, i + 1);
+                Some(i + 1)
+            }
+            o => o,
+        }),
+        (ID_RMODE, 1 /* CBN_SELCHANGE */) => rules::mode_controls(hwnd, with_state(|s| s.rsel.is_some()).unwrap_or(false)),
+        (ID_RFILL, 7 /* CBN_DROPDOWN */) => rules::refresh_windows(hwnd),
+        (ID_RFILL, 1 /* CBN_SELCHANGE */) => rules::take_window(hwnd),
         (ID_REMOVE, 0) => {
             if let Some((mut cfg, Some(i))) = with_state(|s| (s.cfg.clone(), s.sel)) {
                 if i < cfg.templates.len() {
@@ -1792,6 +2071,7 @@ pub fn open(_owner: HWND) {
                 cfg: cfg.clone(),
                 min_client: (0, 0),
                 sel: None,
+                rsel: None,
             })
         });
         with_state(|s| {
@@ -1800,6 +2080,7 @@ pub fn open(_owner: HWND) {
         });
         fill(hwnd, &cfg);
         templates::refresh_list(hwnd, &cfg, None);
+        rules::refresh_list(hwnd, &cfg, None);
         set_text(hwnd, ID_FOOTER, "");
         apply_theme(hwnd, cfg.theme);
         // always show focus marks and access-key underlines in this window

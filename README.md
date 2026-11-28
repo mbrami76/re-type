@@ -15,9 +15,10 @@ Press a global hotkey and the clipboard text is typed, character by character, i
 - **Safe by default**: line breaks and tabs of the clipboard text are skipped, special characters are mapped to plain ASCII punctuation, the clipboard is emptied after a successful run, and text longer than a limit is refused.
 - **Private**: no network access, no copy of the text is kept (the typing buffer is overwritten after every run), the log never contains typed text.
 - **Templates**: add text and a few navigation keys (Tab, Enter, arrows, Home, End, Backspace, Delete) before or after the clipboard text, each template with its own hotkey. Templates cannot press shortcuts or function keys on purpose.
+- **Input modes per application**: for windows chosen by title (wildcards allowed), send real key presses (scancodes), optionally with the keyboard layout of a remote computer, or paste instead of Unicode characters. Useful for web-based remote desktop clients that ignore Unicode keystrokes.
 - **Windows integration**: tray icon, start at sign-in, optional run as administrator (with the Windows consent prompt), dark mode and high contrast, full keyboard and screen-reader use, in-app Help.
 
-Status: version 1.0.0, Windows 10 and 11 (64-bit). Linux (KDE, GNOME) is planned. Languages: English, Italian, French, German, Spanish and Portuguese (see [Help needed: translations](#help-needed-translations)).
+Status: version 1.1.0, Windows 10 and 11 (64-bit). Linux (KDE, GNOME) is planned. Languages: English, Italian, French, German, Spanish and Portuguese (see [Help needed: translations](#help-needed-translations)).
 
 ## Quick start
 

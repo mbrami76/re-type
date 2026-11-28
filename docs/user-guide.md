@@ -41,6 +41,22 @@ Everything else is typed as written. Examples:
 
 A template that uses anything else (for example `{CTRL+A}` or `{F5}`) is refused when you save. If an older settings file contains one, it is switched off when loaded (not deleted) and a notice tells you why.
 
+### Input modes (Input modes page)
+
+Re:Type normally sends each character as a Unicode character, independent of the keyboard layout. Some programs ignore such characters, for example remote desktop clients that run in a web browser: typing by hand works there, but Re:Type's typing does not arrive. For those programs add an entry on the **Input modes** page:
+
+- **Window title**: a pattern for the title of the program's window. `*` stands for any text, `?` for one character; upper and lower case are the same. Example: `*Remote*`. **Fill from an open window** copies the title of an open window into the field; replace the parts that change with `*`. A pattern made only of `*` and `?` is refused.
+- **Input mode**: *Unicode characters* (default), *Real key presses (scancodes)* or *Paste (Ctrl+V)*.
+- **Keyboard layout of the remote computer** (real key presses only): the computer that finally receives the keys reads them with its own layout, so choose that layout. *The layout of the window* is right when both computers use the same one. Your own layout is not changed.
+- **Characters not on that layout** (real key presses only): characters the layout cannot produce with Shift and AltGr, such as emoji, are sent as Unicode characters (the program may ignore them) or pasted. A notice tells you how many there were.
+- **Wait before the pasted text is cleared**: for every entry that pastes, the text stays on the clipboard this long (default 500 ms), then the clipboard is emptied. Pasted text is kept out of the clipboard history. If *Clear the clipboard after it was typed successfully* is off, your copied text is put back afterwards.
+
+The entries are checked from the top; the first enabled entry that matches the window title is used, and every other window keeps Unicode characters. Use **Move up** and **Move down** to change the order. At most 50 entries.
+
+Warnings: real key presses use AltGr (Ctrl+Alt) for some characters, and the program in front on this computer may take Ctrl+Alt combinations as shortcuts. Paste briefly puts the text on the clipboard, where other programs could read it.
+
+To try it without a remote desktop, open `re-type/tests/manual/remote-client-emulator.html` in a browser (see the README next to it).
+
 ### Startup and administrator rights (Startup page)
 
 - **Start Re:Type when I sign in to Windows**: adds a per-user entry (no administrator rights needed). Off removes it. If you move the program file, Re:Type repairs the entry the next time you start it. If you switched the entry off in Task Manager (Startup apps), Windows keeps it off; the page says so, and saving with the option on turns it back on.
@@ -98,7 +114,7 @@ Both are in `%APPDATA%\re-type\`:
 ## Known limits
 
 - Hotkey conflict detection only sees hotkeys that other programs registered with Windows. A shortcut handled inside a program (for example Ctrl+Shift+V in a browser) cannot be detected; it only applies while that program has the focus.
-- Programs that read raw scan codes (some games, some remote-desktop clients) may ignore the typed characters.
+- Programs that read raw scan codes (some games, some remote-desktop clients, also in a web browser) may ignore the typed characters; use the Input modes page for them. Real key presses need the keyboard layout of the receiving computer, and paste depends on the program accepting it.
 - Typing is as fast as the target accepts it; use the keystroke delay for slow targets.
 - Re:Type types into whatever has the keyboard focus. If the focus is not on a text field, the keystrokes act as commands (Tab and Enter included). Click into the target field before pressing the hotkey.
 - In web browsers the Tab key moves the focus out of a text box. If your text contains tabs, set **Tab is typed as** to *Spaces* or *(skipped)*.

@@ -29,7 +29,7 @@ WARNINGS THAT APPLY EVERYWHERE
 - Re:Type types into whatever has the focus. If the focus is not on a text field, the keystrokes act as commands (Tab and Enter included). Click into the right field first.
 - Never leave a password or other secret on the clipboard longer than needed. Windows clipboard history (Win+V), the cloud clipboard and clipboard managers may keep their own copy; Re:Type cannot remove it.
 - Do not type secrets while someone can watch the screen or while screen sharing is on: the text appears in the field like any typed text.
-- Programs that read raw keyboard scan codes (some games and some remote-desktop clients) may ignore the typed characters. Increase the delay between keystrokes for slow targets.
+- Programs that read raw keyboard scan codes (some games and some remote-desktop clients, also in a web browser) may ignore the typed characters. For those, choose real key presses or paste on the Input modes page. Increase the delay between keystrokes for slow targets.
 
 SETTINGS, PAGE BY PAGE
 ";
@@ -111,6 +111,20 @@ Warning: {ENTER} can submit a form and {TAB} moves the focus, so test a template
 
 ";
 
+const INPUT: &str = "\
+Input modes page
+Re:Type normally sends each character as a Unicode character. That works with any keyboard layout, but some programs ignore such characters, for example remote desktop clients that run in a web browser: there typing by hand works and Re:Type's typing does not arrive. For such programs make an entry here.
+- Applications: the list of entries. They are checked from the top when a run starts; the first enabled entry whose window title matches is used. Windows that match no entry keep Unicode characters. Move up and Move down change the order. At most 50 entries.
+- Window title: the title of the program's window, for example *Remote* for every window whose title contains Remote. * stands for any text, ? for one character; upper and lower case are the same. A pattern made only of * and ? is refused, because it would match every window.
+- Fill from an open window: lists the titles of the windows that are open now; choosing one copies its title into the field. Replace the parts that change (such as a page name) with *.
+- Input mode: Unicode characters (default); Real key presses (scancodes), which press the keys of the keyboard layout as if you typed; or Paste (Ctrl+V), which puts the text on the clipboard and pastes it. Template keys (Tab, Enter, arrows) are pressed as keys in every mode.
+- Keyboard layout of the remote computer: for real key presses. The keys are chosen for this layout, because the computer that finally receives them reads them with its own layout. The layout of the window (default) is right when both computers use the same layout. Your own keyboard layout is not changed.
+- Characters not on that layout: characters that the layout cannot produce with Shift and AltGr (for example emoji, or letters with accents on a US layout) are sent as Unicode characters, which the program may ignore, or pasted. A notice says how many there were.
+- Wait before the pasted text is cleared (ms): after Ctrl+V the text stays on the clipboard this long, then the clipboard is emptied. It is kept out of the clipboard history (Win+V). When Clear the clipboard after it was typed successfully is off, the clipboard text you copied is put back afterwards. 100 to 5000; default 500.
+Warning: real key presses use AltGr (Ctrl+Alt) for some characters; on this computer the program in front may take Ctrl+Alt combinations as shortcuts. Paste briefly puts the text on the clipboard, where other programs could read it.
+
+";
+
 const ABOUT: &str = "\
 About page
 Shows the version, the author, the licence and the source code address. Re:Type is free software under the GNU General Public License, version 3 or (at your option) any later version, and comes with NO WARRANTY. The Website and Source code buttons open the fixed addresses in your browser.
@@ -137,7 +151,7 @@ KNOWN LIMITS
 /// The help text in English, with `\n` line breaks.
 pub fn english() -> String {
     let mut t = String::from(COMMON_START);
-    for part in [HOTKEY, TYPING, CLIPBOARD, APPEARANCE, STARTUP, TEMPLATES, ABOUT, KEYBOARD, LIMITS] {
+    for part in [HOTKEY, TYPING, CLIPBOARD, APPEARANCE, STARTUP, TEMPLATES, INPUT, ABOUT, KEYBOARD, LIMITS] {
         t.push_str(part);
     }
     t

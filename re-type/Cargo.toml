@@ -3,7 +3,7 @@
 
 [package]
 name = "re-type"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Types the clipboard text into the foreground window as keystrokes"
