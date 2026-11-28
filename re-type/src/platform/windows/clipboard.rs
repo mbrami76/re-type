@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Michele Brami
 
 //! Clipboard content, copied straight into the wiped-on-drop typing buffer (REQ-FUNC-001,
-//! REQ-FUNC-008, REQ-SEC-003). The clipboard memory belongs to Windows; it is only read.
+//! REQ-FUNC-008, REQ-SEC-003, REQ-FUNC-009). The clipboard memory belongs to Windows; it is only read.
 //!
 //! Order of preference: Unicode text, then copied files (their paths), then "image" and
 //! "other non-text". Windows converts ANSI text to Unicode by itself, so plain `CF_TEXT` is
@@ -11,11 +11,12 @@
 use crate::secure::SecureBuf;
 use crate::typing::ClipboardRead;
 use std::sync::atomic::{AtomicU32, Ordering};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Threading::Sleep;
 use windows_sys::Win32::UI::Shell::DragQueryFileW;
 
@@ -165,4 +166,89 @@ unsafe fn read_files(buf: &mut SecureBuf) -> ClipboardRead {
     }
     buf.set_len(used);
     ClipboardRead::Files
+}
+
+// ---- paste mode (REQ-FUNC-009) ------------------------------------------------------------
+
+/// Puts `units` on the clipboard as Unicode text, owned by `owner` (a window whose thread runs a
+/// message loop), and marks it so that clipboard history, the cloud clipboard and clipboard
+/// monitors leave it alone. Returns the sequence number of the new content.
+pub fn put_text(owner: HWND, units: &[u16]) -> Result<u32, String> {
+    let failed = || crate::i18n::tr("The text could not be put on the clipboard for pasting. Nothing more was typed.");
+    // SAFETY: plain Win32 calls; the clipboard is closed on every path, and the allocated memory
+    // is written only within its size and then handed to the system (or freed on failure).
+    unsafe {
+        let mut opened = false;
+        for _ in 0..20 {
+            if OpenClipboard(owner) != 0 {
+                opened = true;
+                break;
+            }
+            Sleep(25);
+        }
+        if !opened {
+            return Err(failed());
+        }
+        let ok = EmptyClipboard() != 0 && set_global(CF_UNICODETEXT, units, true) && {
+            for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                let f = RegisterClipboardFormatW(crate::platform::windows::tray::wide(name).as_ptr());
+                if f != 0 {
+                    // a DWORD 0: "no"; for the first format only its presence counts
+                    set_global(f, &[0, 0], false);
+                }
+            }
+            true
+        };
+        CloseClipboard();
+        if ok {
+            Ok(GetClipboardSequenceNumber())
+        } else {
+            Err(failed())
+        }
+    }
+}
+
+/// Copies `units` (plus a terminating NUL when `nul`) into movable global memory and sets it as
+/// clipboard format `format`. The clipboard must be open.
+unsafe fn set_global(format: u32, units: &[u16], nul: bool) -> bool {
+    let n = units.len() + usize::from(nul);
+    let h = GlobalAlloc(GMEM_MOVEABLE, n * 2);
+    if h.is_null() {
+        return false;
+    }
+    let p = GlobalLock(h) as *mut u16;
+    if p.is_null() {
+        GlobalFree(h);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+    if nul {
+        *p.add(units.len()) = 0;
+    }
+    GlobalUnlock(h);
+    if SetClipboardData(format, h as _).is_null() {
+        GlobalFree(h);
+        return false;
+    }
+    true
+}
+
+/// Empties the clipboard if it still holds the content with sequence number `seq` (what Re:Type
+/// put there for a paste); anything copied since is left alone.
+pub fn clear_if_still(seq: u32) -> bool {
+    // SAFETY: plain Win32 calls; the clipboard is closed on every path.
+    unsafe {
+        for _ in 0..20 {
+            if GetClipboardSequenceNumber() != seq {
+                return false;
+            }
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                let emptied = GetClipboardSequenceNumber() == seq && EmptyClipboard() != 0;
+                CloseClipboard();
+                return emptied;
+            }
+            Sleep(25);
+        }
+        false
+    }
 }

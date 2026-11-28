@@ -6,6 +6,7 @@
 
 use crate::actions::{NewlineMode, TabMode, TextOptions};
 use crate::hotkey::Hotkey;
+use crate::inputmode::{self, Fallback, InputChoice, InputMode, InputRule};
 use crate::pattern;
 use crate::pattern::Segment;
 use crate::safechars::SafeMode;
@@ -87,6 +88,10 @@ pub struct Config {
     /// Optional global shortcut of the pick mode; empty means none.
     pub pick_hotkey: String,
     pub templates: Vec<Template>,
+    /// Known applications with their input mode, checked in order (REQ-FUNC-009).
+    pub input_rules: Vec<InputRule>,
+    /// How long pasted text stays on the clipboard before it is emptied.
+    pub paste_clear_delay_ms: u32,
 }
 
 impl Default for Config {
@@ -106,6 +111,8 @@ impl Default for Config {
             elevated: false,
             pick_enabled: true,
             pick_hotkey: String::new(),
+            input_rules: Vec::new(),
+            paste_clear_delay_ms: 500,
             templates: vec![
                 Template {
                     name: "Clipboard + Tab".into(),
@@ -246,6 +253,56 @@ impl Config {
                 }
             }
         }
+        if let Some(t) = obj.get("input").and_then(Value::as_object) {
+            let d = Config::default();
+            if let Some(v) = t.get("paste_clear_delay_ms") {
+                c.paste_clear_delay_ms = clamp_u32(v, inputmode::PASTE_CLEAR_DELAY_RANGE, d.paste_clear_delay_ms, "input.paste_clear_delay_ms", &mut w);
+            }
+            match t.get("rules").map(Value::as_array) {
+                None => {}
+                Some(None) => w.push("input.rules is not a list, ignored".into()),
+                Some(Some(items)) => {
+                    for (i, item) in items.iter().enumerate() {
+                        if c.input_rules.len() >= inputmode::MAX_RULES {
+                            w.push(format!("input.rules: only the first {} rules are used", inputmode::MAX_RULES));
+                            break;
+                        }
+                        let Some(o) = item.as_object() else {
+                            w.push(format!("input rule #{} ignored (not an object)", i + 1));
+                            continue;
+                        };
+                        let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                        let mut r = InputRule {
+                            enabled: o.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                            title: text("title"),
+                            mode: InputMode::Scancode,
+                            layout: text("layout").trim().to_ascii_uppercase(),
+                            fallback: Fallback::Unicode,
+                        };
+                        match o.get("mode").and_then(Value::as_str).map(InputMode::parse_name) {
+                            Some(Some(m)) => r.mode = m,
+                            _ => {
+                                r.enabled = false;
+                                w.push(format!("input rule #{} was switched off: unknown mode", i + 1));
+                            }
+                        }
+                        if let Some(f) = o.get("fallback") {
+                            match f.as_str().and_then(Fallback::parse_name) {
+                                Some(f) => r.fallback = f,
+                                None => w.push(format!("input rule #{}: unknown fallback, unicode used", i + 1)),
+                            }
+                        }
+                        // a broken rule is switched off, not deleted
+                        let errors = inputmode::rule_errors(&r);
+                        if r.enabled && !errors.is_empty() {
+                            r.enabled = false;
+                            w.push(format!("input rule #{} was switched off: {}", i + 1, errors.join("; ")));
+                        }
+                        c.input_rules.push(r);
+                    }
+                }
+            }
+        }
         if let Some(list) = obj.get("templates") {
             match list.as_array() {
                 None => w.push("templates is not a list, defaults used".into()),
@@ -305,6 +362,19 @@ impl Config {
         root.insert("pick_target".into(), json!({ "enabled": self.pick_enabled, "hotkey": self.pick_hotkey }));
         root.insert("startup".into(), json!({ "at_logon": self.start_at_logon, "elevated": self.elevated }));
         root.insert(
+            "input".into(),
+            json!({
+                "paste_clear_delay_ms": self.paste_clear_delay_ms,
+                "rules": self.input_rules.iter().map(|r| json!({
+                    "enabled": r.enabled,
+                    "title": r.title,
+                    "mode": r.mode.as_str(),
+                    "layout": r.layout,
+                    "fallback": r.fallback.as_str(),
+                })).collect::<Vec<_>>(),
+            }),
+        );
+        root.insert(
             "templates".into(),
             Value::Array(
                 self.templates
@@ -325,12 +395,43 @@ impl Config {
             max_chars: self.max_chars as usize,
             files: self.files,
             clear_clipboard: self.clear_clipboard,
+            input: InputChoice { paste_clear_delay_ms: self.paste_clear_delay_ms, ..InputChoice::default() },
+        }
+    }
+
+    /// The input mode for a window with this title: the first enabled matching rule, or the
+    /// default Unicode mode. Also returns the rule number (from 1) and its keyboard layout, so
+    /// that only these, never the title, are logged (REQ-FUNC-009).
+    pub fn input_for(&self, title: &str) -> (InputChoice, Option<(usize, String)>) {
+        let base = self.run_options().input;
+        match inputmode::choose(&self.input_rules, title) {
+            None => (base, None),
+            Some((i, r)) => (InputChoice { mode: r.mode, fallback: r.fallback, ..base }, Some((i + 1, r.layout.clone()))),
         }
     }
 
     /// Everything wrong with this configuration, ready to show to the user. Empty means valid.
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if self.input_rules.len() > inputmode::MAX_RULES {
+            errors.push(format!("Input modes: at most {} entries", inputmode::MAX_RULES));
+        }
+        if !(inputmode::PASTE_CLEAR_DELAY_RANGE.0..=inputmode::PASTE_CLEAR_DELAY_RANGE.1).contains(&self.paste_clear_delay_ms) {
+            errors.push(format!(
+                "Input modes: the paste wait must be between {} and {} ms",
+                inputmode::PASTE_CLEAR_DELAY_RANGE.0,
+                inputmode::PASTE_CLEAR_DELAY_RANGE.1
+            ));
+        }
+        for (i, r) in self.input_rules.iter().enumerate() {
+            // a disabled entry may be unfinished, but it must still be storable
+            let e = inputmode::rule_errors(r);
+            if r.enabled || r.title.chars().count() > inputmode::MAX_TITLE_CHARS || !(r.layout.is_empty() || inputmode::valid_layout_id(&r.layout)) {
+                for e in e {
+                    errors.push(format!("Input mode entry {}: {e}", i + 1));
+                }
+            }
+        }
         let mut seen: HashMap<Hotkey, String> = HashMap::new();
         let mut check = |text: &str, label: &str, errors: &mut Vec<String>| match Hotkey::parse(text) {
             Err(e) => errors.push(format!("{label}: {e}")),
@@ -476,6 +577,62 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_rules_load_save_and_choose() {
+        let v: Value = serde_json::from_str(r#"{"input": {"paste_clear_delay_ms": 99999, "rules": [
+            {"title": "*console*", "mode": "scancode", "layout": "00000409", "fallback": "paste"},
+            {"title": "*", "mode": "paste"},
+            {"title": "x", "mode": "warp"},
+            {"title": "y", "mode": "paste", "layout": "abc"},
+            {"enabled": false, "title": "*Remote*", "mode": "paste"},
+            7
+        ]}}"#).unwrap();
+        let (c, w) = Config::from_value(&v);
+        assert_eq!(c.paste_clear_delay_ms, inputmode::PASTE_CLEAR_DELAY_RANGE.1);
+        assert_eq!(c.input_rules.len(), 5);
+        assert!(c.input_rules[0].enabled && c.input_rules[0].fallback == Fallback::Paste);
+        assert!(!c.input_rules[1].enabled, "a rule matching every window is switched off");
+        assert!(!c.input_rules[2].enabled && !c.input_rules[3].enabled);
+        assert!(w.len() >= 4);
+        let (choice, rule) = c.input_for("Web Console - Browser");
+        assert_eq!((choice.mode, choice.fallback), (InputMode::Scancode, Fallback::Paste));
+        assert_eq!(rule, Some((1, "00000409".to_string())));
+        assert_eq!(c.input_for("Notepad").0.mode, InputMode::Unicode);
+        assert_eq!(c.input_for("Remote").0.mode, InputMode::Unicode, "disabled rule ignored");
+        // round trip
+        let (back, w2) = Config::from_value(&c.to_value());
+        assert_eq!(back.input_rules, c.input_rules);
+        assert!(w2.iter().all(|x| !x.contains("input rule #1")));
+    }
+
+    #[test]
+    fn input_rules_are_validated_on_save() {
+        let mut c = Config::default();
+        assert!(c.validate().is_empty());
+        assert!(c.input_rules.is_empty() && c.input_for("anything").0.mode == InputMode::Unicode);
+        c.input_rules.push(InputRule { title: "".into(), ..InputRule::default() });
+        assert!(!c.validate().is_empty());
+        c.input_rules[0].enabled = false;
+        assert!(c.validate().is_empty(), "an unfinished disabled entry can be saved");
+        c.input_rules[0].layout = "bad".into();
+        assert!(!c.validate().is_empty());
+        c.input_rules[0].layout.clear();
+        c.paste_clear_delay_ms = 50;
+        assert!(!c.validate().is_empty());
+        c.paste_clear_delay_ms = 500;
+        c.input_rules = vec![InputRule { title: "a".into(), ..InputRule::default() }; inputmode::MAX_RULES + 1];
+        assert!(!c.validate().is_empty());
+    }
+
+    #[test]
+    fn old_files_without_input_section_load_unchanged() {
+        let v: Value = serde_json::from_str(r#"{"hotkey": "ctrl+alt+shift+v"}"#).unwrap();
+        let (c, w) = Config::from_value(&v);
+        assert!(w.is_empty());
+        assert!(c.input_rules.is_empty());
+        assert_eq!(c.paste_clear_delay_ms, 500);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("re-type-{tag}-{}", std::process::id()));

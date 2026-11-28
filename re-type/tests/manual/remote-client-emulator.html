@@ -1,0 +1,202 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Michele Brami -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remote client emulator</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#1b1f24;--panel:#fff;--line:#c9ced6;--muted:#5b6470;--ok:#1a7f37;--bad:#c62828;--warn:#9a6700;--focus:#0b5cff}
+@media (prefers-color-scheme:dark){:root{--bg:#15181c;--fg:#e6e8eb;--panel:#1f2328;--line:#3a414a;--muted:#9aa4b0;--ok:#4ac26b;--bad:#ff6b6b;--warn:#d4a72c;--focus:#5c9dff}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,"Segoe UI",sans-serif}
+main{max-width:980px;margin:0 auto}
+h1{font-size:20px;margin:0 0 4px}
+p.sub{margin:0 0 14px;color:var(--muted)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:12px}
+label{display:block;font-weight:600;margin-bottom:4px}
+input[type=text]{width:100%;padding:6px 8px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:4px}
+.row{display:flex;flex-wrap:wrap;gap:16px;align-items:center}
+.row label{display:inline;font-weight:400}
+button{font:inherit;padding:5px 12px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--fg);cursor:pointer}
+#screen{position:relative;min-height:160px;background:#0c2140;color:#e9f1ff;border-radius:6px;padding:10px;outline:none;font:16px/1.4 Consolas,"Courier New",monospace;white-space:pre-wrap;word-break:break-all;cursor:text}
+#screen:focus{box-shadow:0 0 0 3px var(--focus)}
+#screen .hint{color:#8fa6c8}
+#screen .caret{display:inline-block;width:8px;height:1.1em;background:#e9f1ff;vertical-align:text-bottom;animation:b 1s steps(1) infinite}
+@keyframes b{50%{opacity:0}}
+#verdict{font-size:18px;font-weight:700;padding:10px;border-radius:6px;border:2px solid var(--line)}
+#verdict.pass{color:var(--ok);border-color:var(--ok)}
+#verdict.fail{color:var(--bad);border-color:var(--bad)}
+#verdict.wait{color:var(--warn);border-color:var(--warn)}
+.stats{display:flex;flex-wrap:wrap;gap:18px;margin-top:8px;color:var(--muted)}
+.stats b{color:var(--fg)}
+#log{height:220px;overflow:auto;font:13px/1.35 Consolas,"Courier New",monospace;background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:6px;margin:0}
+.acc{color:var(--ok)}.rej{color:var(--bad)}.inf{color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>Remote client emulator</h1>
+<p class="sub">Behaves like a web-based remote desktop client: only keyboard events with a physical key code are turned into scancodes and sent to the "remote" screen. Characters injected without a key code (as Unicode keystroke injection does) are dropped.</p>
+
+<section>
+  <label for="expected">Expected text (put here the text you will type, e.g. the clipboard content)</label>
+  <input type="text" id="expected" value="Hello Re:Type 123 @#àèé€ !?">
+  <div class="row" style="margin-top:8px">
+    <label><input type="checkbox" id="strict" checked> Strict: also reject keyCode 0, 229, 231 and key "Unidentified"</label>
+    <label><input type="checkbox" id="allowPaste"> Accept paste (Ctrl+V / paste event)</label>
+    <label>Remote keyboard layout <select id="layout">
+      <option value="local">Same as this computer (uses event.key)</option>
+      <option value="us">US (QWERTY)</option>
+      <option value="it">Italian (QWERTY)</option>
+    </select></label>
+    <button id="reset" type="button">Reset</button>
+  </div>
+</section>
+
+<section>
+  <label id="screenLabel">Remote screen (click here, then type or start Re:Type)</label>
+  <div id="screen" tabindex="0" role="textbox" aria-labelledby="screenLabel" aria-multiline="true"></div>
+</section>
+
+<section>
+  <div id="verdict" class="wait" role="status" aria-live="polite">Waiting for input</div>
+  <div class="stats">
+    <span>Accepted key events: <b id="nAcc">0</b></span>
+    <span>Dropped characters: <b id="nRej">0</b></span>
+    <span>Dropped keys without a character: <b id="nIgn">0</b></span>
+    <span>Pastes: <b id="nPaste">0</b></span>
+  </div>
+</section>
+
+<section>
+  <label for="log">Event log (newest last)</label>
+  <pre id="log" tabindex="0"></pre>
+</section>
+</main>
+
+<script>
+"use strict";
+// PC/AT set-1 scancodes by KeyboardEvent.code. "E0 xx" = extended key.
+const SC = {Escape:"01",Digit1:"02",Digit2:"03",Digit3:"04",Digit4:"05",Digit5:"06",Digit6:"07",Digit7:"08",Digit8:"09",Digit9:"0A",Digit0:"0B",Minus:"0C",Equal:"0D",Backspace:"0E",Tab:"0F",
+KeyQ:"10",KeyW:"11",KeyE:"12",KeyR:"13",KeyT:"14",KeyY:"15",KeyU:"16",KeyI:"17",KeyO:"18",KeyP:"19",BracketLeft:"1A",BracketRight:"1B",Enter:"1C",ControlLeft:"1D",
+KeyA:"1E",KeyS:"1F",KeyD:"20",KeyF:"21",KeyG:"22",KeyH:"23",KeyJ:"24",KeyK:"25",KeyL:"26",Semicolon:"27",Quote:"28",Backquote:"29",ShiftLeft:"2A",Backslash:"2B",
+KeyZ:"2C",KeyX:"2D",KeyC:"2E",KeyV:"2F",KeyB:"30",KeyN:"31",KeyM:"32",Comma:"33",Period:"34",Slash:"35",ShiftRight:"36",NumpadMultiply:"37",AltLeft:"38",Space:"39",CapsLock:"3A",
+Numpad7:"47",Numpad8:"48",Numpad9:"49",NumpadSubtract:"4A",Numpad4:"4B",Numpad5:"4C",Numpad6:"4D",NumpadAdd:"4E",Numpad1:"4F",Numpad2:"50",Numpad3:"51",Numpad0:"52",NumpadDecimal:"53",IntlBackslash:"56",
+NumpadEnter:"E0 1C",ControlRight:"E0 1D",NumpadDivide:"E0 35",AltRight:"E0 38",Home:"E0 47",ArrowUp:"E0 48",PageUp:"E0 49",ArrowLeft:"E0 4B",ArrowRight:"E0 4D",End:"E0 4F",ArrowDown:"E0 50",PageDown:"E0 51",Insert:"E0 52",Delete:"E0 53",MetaLeft:"E0 5B",MetaRight:"E0 5C",ContextMenu:"E0 5D"};
+for (let i=1;i<=12;i++) SC["F"+i] = i<=10 ? (0x3A+i).toString(16).toUpperCase() : (i===11?"57":"58");
+
+// Emulated remote layouts: code -> [normal, Shift, AltGr, Shift+AltGr]. Letters are added below.
+const LAYOUTS = {
+  us: {Backquote:["`","~"],Digit1:["1","!"],Digit2:["2","@"],Digit3:["3","#"],Digit4:["4","$"],Digit5:["5","%"],Digit6:["6","^"],Digit7:["7","&"],Digit8:["8","*"],Digit9:["9","("],Digit0:["0",")"],
+    Minus:["-","_"],Equal:["=","+"],BracketLeft:["[","{"],BracketRight:["]","}"],Backslash:["\\","|"],Semicolon:[";",":"],Quote:["'",'"'],Comma:[",","<"],Period:[".",">"],Slash:["/","?"],IntlBackslash:["\\","|"],Space:[" "," "]},
+  it: {Backquote:["\\","|"],Digit1:["1","!"],Digit2:["2",'"'],Digit3:["3","£"],Digit4:["4","$"],Digit5:["5","%","€"],Digit6:["6","&"],Digit7:["7","/"],Digit8:["8","("],Digit9:["9",")"],Digit0:["0","="],
+    Minus:["'","?"],Equal:["ì","^"],BracketLeft:["è","é","[","{"],BracketRight:["+","*","]","}"],Semicolon:["ò","ç","@"],Quote:["à","°","#"],Backslash:["ù","§"],IntlBackslash:["<",">"],
+    Comma:[",",";"],Period:[".",":"],Slash:["-","_"],Space:[" "," "]}
+};
+for (const L of Object.values(LAYOUTS)) for (let c=65;c<=90;c++){ const ch=String.fromCharCode(c); L["Key"+ch]=[ch.toLowerCase(),ch]; }
+LAYOUTS.it.KeyE[2]="€";
+
+function remoteChar(e){
+  const lay=$("layout").value;
+  if (lay==="local") return [...e.key].length===1 ? e.key : null;
+  const row=LAYOUTS[lay][e.code]; if (!row) return null;
+  const altgr=e.getModifierState("AltGraph") || (e.ctrlKey && e.altKey);
+  let shift=e.shiftKey;
+  if (e.code.startsWith("Key") && e.getModifierState("CapsLock")) shift=!shift;
+  const ch=row[(altgr?2:0)+(shift?1:0)];
+  return ch===undefined ? null : ch;
+}
+
+const $ = id => document.getElementById(id);
+const screen=$("screen"), logEl=$("log"), verdict=$("verdict");
+let text="", nAcc=0, nRej=0, nIgn=0, nPaste=0;
+
+function log(cls,msg){
+  const line=document.createElement("div"); line.className=cls; line.textContent=msg;
+  logEl.appendChild(line);
+  while (logEl.childNodes.length>500) logEl.removeChild(logEl.firstChild);
+  logEl.scrollTop=logEl.scrollHeight;
+}
+function show(v){ return v===""?'""':JSON.stringify(v); }
+
+function rejectReason(e){
+  if (e.isComposing) return "IME composition";
+  if (!e.code) return "empty code";
+  if (!(e.code in SC)) return "code not mapped to a scancode";
+  if ($("strict").checked){
+    if (e.keyCode===0) return "keyCode 0";
+    if (e.keyCode===229) return "keyCode 229 (IME/process key)";
+    if (e.keyCode===231) return "keyCode 231 (VK_PACKET)";
+    if (e.key==="Unidentified") return 'key "Unidentified"';
+  }
+  return null;
+}
+
+function render(){
+  screen.textContent="";
+  if (!text && document.activeElement!==screen){
+    const h=document.createElement("span"); h.className="hint"; h.textContent="(nothing received)"; screen.appendChild(h);
+  } else {
+    screen.appendChild(document.createTextNode(text));
+  }
+  const c=document.createElement("span"); c.className="caret"; screen.appendChild(c);
+  $("nAcc").textContent=nAcc; $("nRej").textContent=nRej; $("nIgn").textContent=nIgn; $("nPaste").textContent=nPaste;
+  const exp=$("expected").value;
+  if (!nAcc && !nRej && !nPaste){ verdict.className="wait"; verdict.textContent="Waiting for input"; return; }
+  if (text===exp && nRej===0){ verdict.className="pass"; verdict.textContent="PASS: the remote screen shows exactly the expected text and no character was dropped."; return; }
+  if (nRej>0 && !text){ verdict.className="fail"; verdict.textContent="FAIL: every character was dropped ("+nRej+"). Typing does not reach the remote session."; return; }
+  if (nRej>0){ verdict.className="fail"; verdict.textContent="FAIL: "+nRej+" character(s) dropped; the remote text differs from the expected text."; return; }
+  if (exp.startsWith(text)){ verdict.className="wait"; verdict.textContent="Receiving… "+text.length+" of "+exp.length+" characters so far, nothing dropped."; return; }
+  verdict.className="fail"; verdict.textContent="FAIL: no event dropped, but the remote text differs from the expected text (layout mismatch: check the remote keyboard layout).";
+}
+
+// The "remote" interprets each accepted key with the local layout; e.key is what that layout produces.
+// With an emulated layout the character is rebuilt from the physical key (event.code), as the remote computer would.
+function apply(e){
+  if (e.ctrlKey && !e.altKey) return;           // shortcuts (Ctrl+V handled by the paste event)
+  if (e.code==="Enter" || e.code==="NumpadEnter") text+="\n";
+  else if (e.code==="Tab") text+="\t";
+  else if (e.code==="Backspace") text=[...text].slice(0,-1).join("");
+  else { const ch=remoteChar(e); if (ch!==null) text+=ch; }   // includes AltGr characters
+}
+
+function onKey(e){
+  const up=e.type==="keyup";
+  const why=rejectReason(e);
+  const desc="key="+show(e.key)+" code="+show(e.code)+" keyCode="+e.keyCode;
+  if (why){
+    // a dropped key that carries no character (a modifier, an unassigned key) changes nothing on screen
+    if (!up) { if ([...e.key].length===1) nRej++; else nIgn++; }
+    log("rej",(up?"UP   ":"DOWN ")+"DROPPED  "+desc+"  -> "+why);
+    if (!(e.ctrlKey && e.code==="KeyV")) e.preventDefault();
+  } else {
+    const sc=SC[e.code], code=up ? (sc.startsWith("E0")? "E0 "+(parseInt(sc.slice(3),16)|0x80).toString(16).toUpperCase() : (parseInt(sc,16)|0x80).toString(16).toUpperCase()) : sc;
+    if (!up){ nAcc++; apply(e); }
+    log("acc",(up?"UP   ":"DOWN ")+"SCANCODE "+code.padEnd(5)+" "+desc+(up?"":"  remote="+show(remoteChar(e)||"")));
+    if (!(e.ctrlKey && e.code==="KeyV")) e.preventDefault();
+  }
+  render();
+}
+
+screen.addEventListener("keydown",onKey);
+screen.addEventListener("keyup",onKey);
+screen.addEventListener("paste",e=>{
+  e.preventDefault();
+  if (!$("allowPaste").checked){ nRej++; log("rej","PASTE    DROPPED (paste not accepted)"); render(); return; }
+  const t=(e.clipboardData && e.clipboardData.getData("text/plain"))||"";
+  nPaste++; text+=t.replace(/\r\n/g,"\n");
+  log("acc","PASTE    "+[...t].length+" characters"); render();
+});
+screen.addEventListener("focus",render);
+screen.addEventListener("blur",render);
+screen.addEventListener("mousedown",()=>screen.focus());
+$("expected").addEventListener("input",render);
+$("layout").addEventListener("change",()=>{ log("inf","Remote layout: "+$("layout").selectedOptions[0].text+". Press Reset before a new test."); render(); });
+$("reset").addEventListener("click",()=>{ text=""; nAcc=nRej=nIgn=nPaste=0; logEl.textContent=""; log("inf","Reset."); screen.focus(); render(); });
+log("inf","Ready. Click the remote screen to give it the focus.");
+render();
+</script>
+</body>
+</html>

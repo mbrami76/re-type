@@ -11,6 +11,7 @@ pub mod actions;
 pub mod config;
 pub mod help;
 pub mod highlight;
+pub mod inputmode;
 pub mod i18n;
 pub mod hotkey;
 pub mod log;

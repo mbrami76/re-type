@@ -279,3 +279,49 @@ pub fn self_elevated() -> bool {
     // SAFETY: the pseudo handle of the current process needs no closing.
     unsafe { token_elevated(windows_sys::Win32::System::Threading::GetCurrentProcess()) }.unwrap_or(false)
 }
+
+/// Title of the top-level window that contains `h`, at most 512 characters (REQ-FUNC-009). For
+/// windows of other programs Windows returns the stored caption without asking the program, so
+/// this cannot hang.
+pub fn root_title(h: HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    if h.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 513];
+    // SAFETY: plain queries; `buf` is a valid buffer of the length passed.
+    let n = unsafe {
+        let root = GetAncestor(h, GA_ROOT);
+        GetWindowTextW(if root.is_null() { h } else { root }, buf.as_mut_ptr(), buf.len() as i32)
+    }
+    .max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Titles of the visible top-level windows of other programs, without duplicates, for the
+/// "Fill from an open window" list of the settings (REQ-FUNC-009). Nothing is stored.
+pub fn open_window_titles() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowTextW, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> i32 {
+        let out = &mut *(lp as *mut Vec<String>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        let mut r: RECT = std::mem::zeroed();
+        if IsWindowVisible(h) == 0 || pid == GetCurrentProcessId() || GetWindowRect(h, &mut r) == 0 || r.right <= r.left || is_shell(h) {
+            return 1;
+        }
+        let mut buf = [0u16; 261];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let t = String::from_utf16_lossy(&buf[..n]);
+        if !t.trim().is_empty() && !t.chars().any(char::is_control) && !out.contains(&t) && out.len() < 100 {
+            out.push(t);
+        }
+        1
+    }
+    let mut out: Vec<String> = Vec::new();
+    // SAFETY: the callback only runs during the call and gets a pointer to `out`.
+    unsafe { EnumWindows(Some(each), &mut out as *mut Vec<String> as LPARAM) };
+    out
+}

@@ -212,9 +212,18 @@ fn elevate_now(hwnd: HWND) {
     tray::notify(hwnd, "Re:Type", &crate::i18n::tr(T_ELEVATE_DECLINED));
 }
 
-fn outcome_notice(o: &Outcome, limit: usize) -> Option<String> {
+fn outcome_notice(o: &Outcome, limit: usize, fallback: crate::inputmode::Fallback) -> Option<String> {
     match o {
-        Outcome::Completed { .. } => None,
+        Outcome::Completed { fallbacks: 0, .. } => None,
+        Outcome::Completed { fallbacks, .. } => Some(match fallback {
+            crate::inputmode::Fallback::Unicode => crate::i18n::trf(
+                "Typed. {0} characters are not on the keyboard layout and were sent as Unicode characters, which some programs ignore.",
+                &[&fallbacks.to_string()],
+            ),
+            crate::inputmode::Fallback::Paste => {
+                crate::i18n::trf("Typed. {0} characters are not on the keyboard layout and were pasted.", &[&fallbacks.to_string()])
+            }
+        }),
         Outcome::Aborted { .. } => Some(crate::i18n::tr("Typing aborted (Esc).")),
         Outcome::NoText => Some(crate::i18n::tr("The clipboard holds no text.")),
         Outcome::Image => Some(crate::i18n::tr("The clipboard holds an image, which cannot be typed. Nothing was typed.")),
@@ -310,7 +319,8 @@ fn start_run(hwnd: HWND, segs: Vec<crate::pattern::Segment>, mods: u32, label: S
     if BUSY.swap(true, Ordering::SeqCst) {
         return; // a run is already in progress
     }
-    let (hwnd_raw, opts) = (hwnd as isize, cfg.run_options());
+    let (hwnd_raw, mut opts) = (hwnd as isize, cfg.run_options());
+    let cfg = cfg.clone();
     let spawned = std::thread::Builder::new().name("typing".into()).spawn(move || {
         // From the tray the taskbar has the focus: hand it back to the user's window, and type
         // nothing if that did not work.
@@ -319,6 +329,27 @@ fn start_run(hwnd: HWND, segs: Vec<crate::pattern::Segment>, mods: u32, label: S
         let window = match target {
             Some((w, _, _)) => w,
             None => (unsafe { GetForegroundWindow() }) as isize,
+        };
+        // the input mode follows the title of the window that receives the text; the title is
+        // dropped right away and never logged (REQ-FUNC-009)
+        let (backend, layout_notice) = {
+            let title = foreground::root_title(window as HWND);
+            let (choice, rule) = cfg.input_for(&title);
+            drop(title);
+            opts.input = choice;
+            match &rule {
+                Some((n, layout)) => log::info(&format!(
+                    "input: rule {n}, mode {}, layout {}, fallback {}",
+                    choice.mode.as_str(),
+                    if layout.is_empty() { "of the window" } else { layout },
+                    choice.fallback.as_str()
+                )),
+                None => log::info("input: no rule, mode unicode"),
+            }
+            let layout = rule.map(|(_, l)| l).unwrap_or_default();
+            let (b, failed) = input::WinBackend::new(choice.mode, window as HWND, &layout, hwnd_raw as HWND);
+            let notice = failed.map(|id| crate::i18n::trf("The keyboard layout {0} could not be loaded; the layout of the window was used.", &[&id]));
+            (b, notice)
         };
         let outcome = if foreground::blocked_by_elevation(window) {
             Outcome::Failed(
@@ -340,23 +371,28 @@ fn start_run(hwnd: HWND, segs: Vec<crate::pattern::Segment>, mods: u32, label: S
                     _ if by_click => match click {
                         Some((x, y)) if foreground::click_at(w, x, y) => {
                             log::info("pick target: focus by click");
-                            typing::run(&input::WinBackend, mods, &segs, &opts)
+                            typing::run(&backend, mods, &segs, &opts)
                         }
                         _ => Outcome::Failed(crate::i18n::tr("The picked field did not take the keyboard focus, not even by a click. Nothing was typed.")),
                     },
                     Err(foreground::Refused::Control) => {
                         Outcome::Failed(crate::i18n::tr("The picked control did not take the keyboard focus. Nothing was typed."))
                     }
-                    Ok(()) => typing::run(&input::WinBackend, mods, &segs, &opts),
+                    Ok(()) => typing::run(&backend, mods, &segs, &opts),
                 }
             }
-            None => typing::run(&input::WinBackend, mods, &segs, &opts),
+            None => typing::run(&backend, mods, &segs, &opts),
             }
         };
+        drop(backend); // unloads a layout loaded for this run only
         BUSY.store(false, Ordering::SeqCst);
         // log events and counts only, never text (REQ-SEC-001)
         log::info(&format!("{label}: {outcome:?}"));
-        if let Some(text) = outcome_notice(&outcome, opts.max_chars) {
+        let notice = match (outcome_notice(&outcome, opts.max_chars, opts.input.fallback), layout_notice) {
+            (Some(a), Some(b)) => Some(format!("{b}\n{a}")),
+            (a, b) => a.or(b),
+        };
+        if let Some(text) = notice {
             let boxed = Box::into_raw(Box::new(text));
             // SAFETY: the main window frees the box in WM_NOTICE; if posting fails we free it here.
             unsafe {
@@ -656,4 +692,38 @@ pub fn run() {
     sniper::stop();
     foreground::remove(fg_hook);
     log::info("exiting");
+}
+
+/// The name Windows gives a keyboard layout, in the language of Windows, or `None` when the
+/// layout is not installed (REQ-FUNC-009).
+pub(crate) fn layout_name(id: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
+    if !crate::inputmode::valid_layout_id(id) {
+        return None;
+    }
+    let key = tray::wide(&format!("SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\{id}"));
+    let read = |value: &str| -> Option<Vec<u16>> {
+        let mut buf = [0u16; 260];
+        let mut size = (buf.len() * 2) as u32;
+        // SAFETY: the buffer has the size passed in bytes.
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), tray::wide(value).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as _, &mut size)
+        };
+        (r == 0).then(|| {
+            let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+            buf[..=n.min(buf.len() - 1)].to_vec()
+        })
+    };
+    if let Some(indirect) = read("Layout Display Name") {
+        let mut out = [0u16; 260];
+        // SAFETY: `indirect` is NUL-terminated; `out` has the length passed.
+        if unsafe { SHLoadIndirectString(indirect.as_ptr(), out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut()) } == 0 {
+            let n = out.iter().position(|c| *c == 0).unwrap_or(0);
+            if n > 0 {
+                return Some(String::from_utf16_lossy(&out[..n]));
+            }
+        }
+    }
+    read("Layout Text").map(|t| String::from_utf16_lossy(&t[..t.len().saturating_sub(1)])).filter(|t| !t.is_empty())
 }

@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Michele Brami
 
 //! One typing run, independent of the operating system (REQ-FUNC-001, REQ-SAFE-001,
-//! REQ-SEC-003). The OS-specific parts are supplied through `Backend`.
+//! REQ-SEC-003, REQ-FUNC-009). The OS-specific parts are supplied through `Backend`.
 
 use crate::actions::{self, Action, TextOptions};
+use crate::inputmode::{Fallback, InputChoice, InputMode};
 use crate::pattern::{self, Segment};
 use crate::secure::SecureBuf;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -63,7 +64,33 @@ pub trait Backend {
     fn sleep_ms(&self, ms: u32);
     /// Waits until the keys of the hotkey are released, then makes sure they are not "stuck".
     fn release_modifiers(&self, hotkey_mods: u32, timeout_ms: u32);
+    /// Scancode mode: true if the keyboard layout of this run can type the UTF-16 unit as real
+    /// key presses (REQ-FUNC-009).
+    fn can_send_as_key(&self, unit: u16) -> bool {
+        let _ = unit;
+        false
+    }
+    /// Scancode mode: types the unit as real key presses; only called after `can_send_as_key`.
+    fn send_as_key(&self, unit: u16) -> Result<(), String> {
+        let _ = unit;
+        Err("scancode typing is not available".into())
+    }
+    /// Paste mode: puts `units` on the clipboard (kept out of clipboard history), presses Ctrl+V,
+    /// waits `clear_after_ms` and empties the clipboard if it still holds that text.
+    fn paste(&self, units: &[u16], clear_after_ms: u32) -> Result<(), String> {
+        let _ = (units, clear_after_ms);
+        Err("paste is not available".into())
+    }
+    /// Puts the text that was read back on the clipboard after a paste-mode run, when the
+    /// user keeps the clipboard (option off). Returns whether it worked.
+    fn restore_clipboard(&self, units: &[u16]) -> bool {
+        let _ = units;
+        false
+    }
 }
+
+/// Longest text pasted at once, in UTF-16 units.
+const PASTE_CHUNK: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RunOptions {
@@ -76,11 +103,14 @@ pub struct RunOptions {
     pub files: FilesMode,
     /// Empty the clipboard after a successful run that typed it.
     pub clear_clipboard: bool,
+    /// How characters are sent (REQ-FUNC-009).
+    pub input: InputChoice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Completed { actions: usize },
+    /// `fallbacks`: characters that the keyboard layout could not type in scancode mode.
+    Completed { actions: usize, fallbacks: usize },
     Aborted { after: usize },
     NoText,
     /// The clipboard holds an image, nothing was typed.
@@ -143,9 +173,10 @@ pub fn names_only(units: &mut [u16], len: usize) -> usize {
 fn inner<B: Backend>(b: &B, mods: u32, segments: &[Segment], o: &RunOptions, buf: &mut SecureBuf) -> Outcome {
     b.release_modifiers(mods, o.release_timeout_ms);
     b.sleep_ms(o.initial_delay_ms);
+    let mut kept_text = false;
     if pattern::needs_clipboard(segments) {
         match b.read_clipboard(buf) {
-            ClipboardRead::Text => {}
+            ClipboardRead::Text => kept_text = true,
             ClipboardRead::Files => match o.files {
                 FilesMode::Paths => {}
                 FilesMode::Names => {
@@ -165,10 +196,65 @@ fn inner<B: Backend>(b: &B, mods: u32, segments: &[Segment], o: &RunOptions, buf
             ClipboardRead::Busy => return Outcome::ClipboardBusy,
         }
     }
+    let read_text = pattern::needs_clipboard(segments);
+    let mode = o.input.mode;
+    let uses_paste = mode == InputMode::Paste || (mode == InputMode::Scancode && o.input.fallback == Fallback::Paste);
+    // text waiting to be pasted; wiped on drop like the typing buffer (REQ-SEC-003)
+    let mut pending = SecureBuf::with_capacity(if uses_paste { PASTE_CHUNK } else { 0 });
+    let mut pasted = false;
     let mut done = 0usize;
+    let mut fallbacks = 0usize;
+    // the high surrogate of a pair fell back, so its low half must too
+    let mut pair_fell_back = false;
+    let flush = |pending: &mut SecureBuf, pasted: &mut bool| -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let r = b.paste(pending.as_units(), o.input.paste_clear_delay_ms);
+        pending.clear();
+        *pasted = true;
+        r
+    };
     for action in actions::build(segments, buf.as_units(), o.text) {
         if b.escape_pressed() {
             return Outcome::Aborted { after: done };
+        }
+        if let (Action::Unit(u), true) = (action, mode != InputMode::Unicode) {
+            let low = (0xDC00..=0xDFFF).contains(&u);
+            let as_key = mode == InputMode::Scancode && !(low && pair_fell_back) && b.can_send_as_key(u);
+            let to_paste = mode == InputMode::Paste || (!as_key && o.input.fallback == Fallback::Paste);
+            if mode == InputMode::Scancode && !as_key && !low {
+                fallbacks += 1;
+            }
+            pair_fell_back = !as_key && (0xD800..=0xDBFF).contains(&u);
+            let sent = if to_paste {
+                if pending.len() + 1 >= pending.capacity() && !low {
+                    if let Err(e) = flush(&mut pending, &mut pasted) {
+                        return Outcome::Failed(e);
+                    }
+                }
+                let n = pending.len();
+                pending.storage_mut()[n] = u;
+                pending.set_len(n + 1);
+                Ok(())
+            } else {
+                match flush(&mut pending, &mut pasted) {
+                    Err(e) => Err(e),
+                    Ok(()) if as_key => b.send_as_key(u),
+                    Ok(()) => b.send(&action),
+                }
+            };
+            if let Err(e) = sent {
+                return Outcome::Failed(e);
+            }
+            if o.char_delay_ms > 0 && !to_paste {
+                b.sleep_ms(o.char_delay_ms);
+            }
+            done += 1;
+            continue;
+        }
+        if let Err(e) = flush(&mut pending, &mut pasted) {
+            return Outcome::Failed(e);
         }
         match action {
             Action::DelayMs(ms) => {
@@ -194,10 +280,19 @@ fn inner<B: Backend>(b: &B, mods: u32, segments: &[Segment], o: &RunOptions, buf
         }
         done += 1;
     }
-    if o.clear_clipboard && pattern::needs_clipboard(segments) {
+    if let Err(e) = flush(&mut pending, &mut pasted) {
+        return Outcome::Failed(e);
+    }
+    if pasted {
+        // the paste replaced the clipboard and emptied it: give the text back if the user keeps
+        // the clipboard after typing (REQ-SEC-005)
+        if !o.clear_clipboard && read_text && kept_text {
+            b.restore_clipboard(buf.as_units());
+        }
+    } else if o.clear_clipboard && read_text {
         b.clear_clipboard();
     }
-    Outcome::Completed { actions: done }
+    Outcome::Completed { actions: done, fallbacks }
 }
 
 #[cfg(test)]
@@ -272,6 +367,7 @@ mod tests {
             max_chars: 16,
             files: FilesMode::Paths,
             clear_clipboard: true,
+            input: InputChoice::default(),
         }
     }
     fn segs(p: &str) -> Vec<Segment> {
@@ -287,7 +383,7 @@ mod tests {
     fn completes_and_wipes() {
         let m = Mock::new(Some("hello"));
         let (out, buf) = run_buf(&m, "{CLIP}{TAB}", &opts());
-        assert_eq!(out, Outcome::Completed { actions: 6 });
+        assert_eq!(out, Outcome::Completed { actions: 6, fallbacks: 0 });
         assert_eq!(m.sent.borrow().len(), 6);
         assert!(buf.is_wiped() && buf.is_empty());
         assert_eq!(m.slept.get(), 10 + 6 * 2);
@@ -369,14 +465,14 @@ mod tests {
         let m = Mock::new(None);
         assert_eq!(run_buf(&m, "{CLIP}", &opts()).0, Outcome::NoText);
         let out = run(&m, 0, &segs("ab{ENTER}"), &opts());
-        assert_eq!(out, Outcome::Completed { actions: 3 });
+        assert_eq!(out, Outcome::Completed { actions: 3, fallbacks: 0 });
     }
 
     #[test]
     fn delay_is_sliced_and_interruptible() {
         let m = Mock::new(None);
         let out = run(&m, 0, &segs("{DELAY 100}a"), &opts());
-        assert_eq!(out, Outcome::Completed { actions: 2 });
+        assert_eq!(out, Outcome::Completed { actions: 2, fallbacks: 0 });
         let m2 = Mock::new(None);
         m2.esc_after.set(Some(0));
         assert_eq!(run(&m2, 0, &segs("{DELAY 100}a"), &opts()), Outcome::Aborted { after: 0 });
@@ -428,5 +524,154 @@ mod tests {
             assert_eq!(out, want);
             assert!(m.sent.borrow().is_empty() && buf.is_wiped());
         }
+    }
+}
+
+#[cfg(test)]
+mod input_mode_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Records every event as text: `U:x` Unicode unit, `K:x` key press, `P:text` paste,
+    /// `R:text` restored clipboard, `C` cleared, `V:vk` other key.
+    struct Rec {
+        clip: Vec<u16>,
+        keyable: &'static str,
+        log: RefCell<Vec<String>>,
+        esc_at: Option<usize>,
+        paste_fails: bool,
+    }
+    fn rec(clip: &str, keyable: &'static str) -> Rec {
+        Rec { clip: clip.encode_utf16().collect(), keyable, log: RefCell::new(vec![]), esc_at: None, paste_fails: false }
+    }
+    impl Backend for Rec {
+        fn read_clipboard(&self, buf: &mut SecureBuf) -> ClipboardRead {
+            buf.fill_from(&self.clip).map(|_| ClipboardRead::Text).unwrap_or(ClipboardRead::TooLong)
+        }
+        fn send(&self, a: &Action) -> Result<(), String> {
+            let e = match *a {
+                Action::Unit(u) => format!("U:{}", String::from_utf16_lossy(&[u])),
+                Action::Key { vk, .. } => format!("V:{vk}"),
+                Action::DelayMs(_) => return Ok(()),
+            };
+            self.log.borrow_mut().push(e);
+            Ok(())
+        }
+        fn clear_clipboard(&self) -> bool {
+            self.log.borrow_mut().push("C".into());
+            true
+        }
+        fn escape_pressed(&self) -> bool {
+            self.esc_at.is_some_and(|n| self.log.borrow().len() >= n)
+        }
+        fn sleep_ms(&self, _: u32) {}
+        fn release_modifiers(&self, _: u32, _: u32) {}
+        fn can_send_as_key(&self, unit: u16) -> bool {
+            self.keyable.encode_utf16().any(|k| k == unit)
+        }
+        fn send_as_key(&self, unit: u16) -> Result<(), String> {
+            self.log.borrow_mut().push(format!("K:{}", String::from_utf16_lossy(&[unit])));
+            Ok(())
+        }
+        fn paste(&self, units: &[u16], _: u32) -> Result<(), String> {
+            if self.paste_fails {
+                return Err("paste failed".into());
+            }
+            self.log.borrow_mut().push(format!("P:{}", String::from_utf16_lossy(units)));
+            Ok(())
+        }
+        fn restore_clipboard(&self, units: &[u16]) -> bool {
+            self.log.borrow_mut().push(format!("R:{}", String::from_utf16_lossy(units)));
+            true
+        }
+    }
+
+    fn opts(mode: InputMode, fallback: Fallback) -> RunOptions {
+        RunOptions {
+            text: TextOptions::default(),
+            initial_delay_ms: 0,
+            char_delay_ms: 0,
+            release_timeout_ms: 0,
+            max_chars: 10_000,
+            files: FilesMode::Paths,
+            clear_clipboard: true,
+            input: InputChoice { mode, fallback, paste_clear_delay_ms: 100 },
+        }
+    }
+    fn go(m: &Rec, pattern: &str, o: &RunOptions) -> (Outcome, Vec<String>) {
+        let segs = pattern::parse(pattern).unwrap();
+        let mut buf = SecureBuf::with_capacity(o.max_chars);
+        let out = run_with_buf(m, 0, &segs, o, &mut buf);
+        assert!(buf.as_units().is_empty());
+        (out, m.log.borrow().clone())
+    }
+
+    #[test]
+    fn unicode_mode_is_unchanged() {
+        let m = rec("ab", "ab");
+        let (out, log) = go(&m, "{CLIPBOARD}", &opts(InputMode::Unicode, Fallback::Paste));
+        assert_eq!(out, Outcome::Completed { actions: 2, fallbacks: 0 });
+        assert_eq!(log, ["U:a", "U:b", "C"]);
+    }
+
+    #[test]
+    fn scancode_mode_falls_back_to_unicode_per_character() {
+        let m = rec("a\u{e8}b\u{1F600}", "ab");
+        let (out, log) = go(&m, "{CLIPBOARD}", &opts(InputMode::Scancode, Fallback::Unicode));
+        assert_eq!(out, Outcome::Completed { actions: 5, fallbacks: 2 });
+        assert_eq!(&log[..3], ["K:a", "U:\u{e8}", "K:b"]);
+        assert!(log[3].starts_with("U:") && log[4].starts_with("U:"));
+        assert_eq!(log[5], "C");
+    }
+
+    #[test]
+    fn scancode_mode_pastes_consecutive_fallbacks_in_one_block() {
+        let m = rec("a\u{e8}\u{e9}b\u{1F600}", "ab");
+        let (out, log) = go(&m, "{CLIPBOARD}", &opts(InputMode::Scancode, Fallback::Paste));
+        assert_eq!(out, Outcome::Completed { actions: 6, fallbacks: 3 });
+        assert_eq!(log, ["K:a", "P:\u{e8}\u{e9}", "K:b", "P:\u{1F600}"]);
+    }
+
+    #[test]
+    fn paste_mode_pastes_text_parts_and_keeps_template_keys() {
+        let m = rec("xy", "");
+        let (out, log) = go(&m, "id-{CLIPBOARD}{TAB}ok", &opts(InputMode::Paste, Fallback::Unicode));
+        assert!(matches!(out, Outcome::Completed { fallbacks: 0, .. }));
+        assert_eq!(log, ["P:id-xy", "V:9", "P:ok"]);
+    }
+
+    #[test]
+    fn paste_mode_gives_the_text_back_when_the_clipboard_is_kept() {
+        let m = rec("xy", "");
+        let o = RunOptions { clear_clipboard: false, ..opts(InputMode::Paste, Fallback::Unicode) };
+        let (_, log) = go(&m, "{CLIPBOARD}", &o);
+        assert_eq!(log, ["P:xy", "R:xy"]);
+    }
+
+    #[test]
+    fn long_paste_is_split_without_breaking_a_surrogate_pair() {
+        let mut text = "a".repeat(PASTE_CHUNK - 2);
+        text.push('\u{1F600}');
+        text.push_str("bc");
+        let m = rec(&text, "");
+        let (_, log) = go(&m, "{CLIPBOARD}", &opts(InputMode::Paste, Fallback::Unicode));
+        let parts: Vec<&String> = log.iter().filter(|e| e.starts_with("P:")).collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| !p.contains('\u{FFFD}')));
+        let joined: String = parts.iter().map(|p| &p[2..]).collect();
+        assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn paste_failure_and_abort_wipe_everything() {
+        let mut m = rec("xy", "");
+        m.paste_fails = true;
+        let (out, _) = go(&m, "{CLIPBOARD}", &opts(InputMode::Paste, Fallback::Unicode));
+        assert_eq!(out, Outcome::Failed("paste failed".into()));
+        let mut m = rec("abcd", "abcd");
+        m.esc_at = Some(2);
+        let (out, log) = go(&m, "{CLIPBOARD}", &opts(InputMode::Scancode, Fallback::Unicode));
+        assert_eq!(out, Outcome::Aborted { after: 2 });
+        assert_eq!(log, ["K:a", "K:b"]);
     }
 }
