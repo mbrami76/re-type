@@ -10,7 +10,7 @@ The default hotkey is **Ctrl+Alt+Shift+V**. Hold the keys, release them, and the
 
 ### Settings
 
-The window has a list of sections on the left (Hotkeys, Typing, Clipboard, Appearance, Startup, Templates, Help, About) and the options of the selected section on the right. Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PgDn and Ctrl+PgUp move through the sections from anywhere. The button **settings.json** at the bottom opens the folder that holds the settings file.
+The window has a list of sections on the left (Hotkeys, Typing, Clipboard, Appearance, Startup, Templates, Input modes, Help, About) and the options of the selected section on the right. Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PgDn and Ctrl+PgUp move through the sections from anywhere. The lists of templates and of input-mode entries show only the name or window title; entries that are switched off are grayed out. The button **settings.json** at the bottom opens the folder that holds the settings file.
 
 - **Hotkeys**: type a combination such as `ctrl+alt+shift+v`. **Check** tells you whether Windows lets the application use it. **Find free** proposes a free Ctrl combination for the same key. The same page switches **Pick target and type** on or off and gives it an optional shortcut of its own (default: none; the tray command is hidden while it is off).
 - **Delay before typing**: a short wait so the target window is ready.

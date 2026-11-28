@@ -23,7 +23,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX};
+use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, DRAWITEMSTRUCT, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, ODS_FOCUS, ODS_SELECTED, ODT_LISTBOX};
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -934,7 +934,7 @@ together with start at sign-in the prompt appears at every sign-in. The consent 
         }
         Page::Input => {
             label(p, ID_RLIST, T_RLIST);
-            create(p, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32, WS_EX_CLIENTEDGE, ID_RLIST);
+            create(p, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32, WS_EX_CLIENTEDGE, ID_RLIST);
             button(p, ID_RADD, T_ADD);
             button(p, ID_RREMOVE, T_REMOVE);
             button(p, ID_RUP, T_RUP);
@@ -976,7 +976,7 @@ together with start at sign-in the prompt appears at every sign-in. The consent 
         }
         Page::Templates => {
             label(p, ID_LIST, T_LIST);
-            create(p, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32, WS_EX_CLIENTEDGE, ID_LIST);
+            create(p, "LISTBOX", "", WS_TABSTOP | WS_VSCROLL | (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32, WS_EX_CLIENTEDGE, ID_LIST);
             button(p, ID_ADD, T_ADD);
             button(p, ID_REMOVE, T_REMOVE);
             label(p, ID_TNAME, T_TNAME);
@@ -1030,6 +1030,7 @@ fn apply_font(st: &State) {
             EnumChildWindows(w, Some(enum_set_font), st.font as LPARAM);
         }
         SendMessageW(st.tab, WM_SETFONT, st.font as usize, 1);
+        set_list_row_height(st.font);
     }
 }
 
@@ -1248,13 +1249,9 @@ mod rules {
             let list = item(hwnd, ID_RLIST);
             SendMessageW(list, LB_RESETCONTENT, 0, 0);
             for r in &cfg.input_rules {
-                let mode = match r.mode {
-                    InputMode::Unicode => crate::i18n::tr("Unicode"),
-                    InputMode::Scancode => crate::i18n::tr("Keys"),
-                    InputMode::Paste => crate::i18n::tr("Paste"),
-                };
-                let line = format!("{} {} ({mode})", if r.enabled { "[x]" } else { "[ ]" }, r.title);
-                SendMessageW(list, LB_ADDSTRING, 0, wide(&line).as_ptr() as LPARAM);
+                // only the title is shown; a disabled entry is drawn grayed out (see draw_list_item)
+                let title = if r.title.is_empty() { "\u{2026}" } else { r.title.as_str() };
+                add_entry(list, title, r.enabled);
             }
             SendMessageW(list, LB_SETCURSEL, sel.unwrap_or(usize::MAX), 0);
         }
@@ -1368,8 +1365,7 @@ mod templates {
             let list = item(hwnd, ID_LIST);
             SendMessageW(list, LB_RESETCONTENT, 0, 0);
             for t in &cfg.templates {
-                let line = format!("{} {}", if t.enabled { "[x]" } else { "[ ]" }, t.name);
-                SendMessageW(list, LB_ADDSTRING, 0, wide(&line).as_ptr() as LPARAM);
+                add_entry(list, &t.name, t.enabled);
             }
             SendMessageW(list, LB_SETCURSEL, sel.unwrap_or(usize::MAX), 0);
         }
@@ -1623,6 +1619,15 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                 templates::refresh_list(hwnd, &cfg, new);
             }
         }
+        // the list shows at once whether the entry is enabled
+        (ID_RENABLED, 0) => rules::edit(hwnd, |_, old| old),
+        (ID_TENABLED, 0) => {
+            if let Some((mut cfg, sel)) = with_state(|s| (s.cfg.clone(), s.sel)) {
+                templates::commit_detail(hwnd, &mut cfg, sel);
+                with_state(|s| s.cfg = cfg.clone());
+                templates::refresh_list(hwnd, &cfg, sel);
+            }
+        }
         (ID_RLIST, 1 /* LBN_SELCHANGE */) => {
             // SAFETY: plain message.
             let new = usize::try_from(unsafe { SendMessageW(item(hwnd, ID_RLIST), LB_GETCURSEL, 0, 0) }).ok();
@@ -1755,6 +1760,62 @@ fn compute_min_client(hwnd: HWND, font: HFONT, dpi: u32, pages: &[HWND], tab: HW
     }
 }
 
+/// Adds one entry to an owner-drawn list; the item data keeps whether the entry is enabled (REQ-FUNC-009).
+unsafe fn add_entry(list: HWND, text: &str, enabled: bool) {
+    let i = SendMessageW(list, LB_ADDSTRING, 0, wide(text).as_ptr() as LPARAM);
+    if i >= 0 {
+        SendMessageW(list, LB_SETITEMDATA, i as WPARAM, enabled as LPARAM);
+    }
+}
+
+/// Sets the row height of the owner-drawn lists from the window font, so the rows follow the display scale.
+unsafe fn set_list_row_height(font: HFONT) {
+    let dc = GetDC(std::ptr::null_mut());
+    let old = SelectObject(dc, font as HGDIOBJ);
+    let mut tm: TEXTMETRICW = std::mem::zeroed();
+    GetTextMetricsW(dc, &mut tm);
+    SelectObject(dc, old);
+    ReleaseDC(std::ptr::null_mut(), dc);
+    let h = (tm.tmHeight + tm.tmExternalLeading + 4).max(16);
+    for id in [ID_LIST, ID_RLIST] {
+        SendMessageW(item(std::ptr::null_mut(), id), LB_SETITEMHEIGHT, 0, h as LPARAM);
+    }
+}
+
+/// Draws one row of the template and application lists: the name only, in the colours of the
+/// active scheme, grayed out when the entry is disabled. Selection and focus follow the system.
+unsafe fn draw_list_item(d: &DRAWITEMSTRUCT) {
+    let p = theme::palette();
+    let hc = theme::high_contrast();
+    let mut rc = d.rcItem;
+    let selected = d.itemState & ODS_SELECTED != 0;
+    if d.itemID != u32::MAX {
+        let enabled = SendMessageW(d.hwndItem, LB_GETITEMDATA, d.itemID as WPARAM, 0) != 0;
+        let (bg, fg) = if selected {
+            (GetSysColor(COLOR_HIGHLIGHT), if enabled || hc { GetSysColor(COLOR_HIGHLIGHTTEXT) } else { p.disabled })
+        } else {
+            (p.edit_bg, if enabled { p.edit_text } else { p.disabled })
+        };
+        let brush = CreateSolidBrush(bg);
+        FillRect(d.hDC, &rc, brush);
+        DeleteObject(brush as HGDIOBJ);
+        let len = SendMessageW(d.hwndItem, LB_GETTEXTLEN, d.itemID as WPARAM, 0);
+        if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            SendMessageW(d.hwndItem, LB_GETTEXT, d.itemID as WPARAM, buf.as_mut_ptr() as LPARAM);
+            SetBkMode(d.hDC, TRANSPARENT as i32);
+            SetTextColor(d.hDC, fg);
+            rc.left += 4;
+            rc.right -= 2;
+            DrawTextW(d.hDC, buf.as_ptr(), len as i32, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            rc = d.rcItem;
+        }
+    }
+    if d.itemState & ODS_FOCUS != 0 && d.itemState & 0x0200 /* ODS_NOFOCUSRECT */ == 0 {
+        DrawFocusRect(d.hDC, &rc);
+    }
+}
+
 unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
@@ -1768,6 +1829,14 @@ unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetClientRect(hwnd, &mut rc);
             theme::fill_bg(wp as HDC, &rc);
             1
+        }
+        WM_DRAWITEM => {
+            let d = &*(lp as *const DRAWITEMSTRUCT);
+            if d.CtlType == ODT_LISTBOX {
+                draw_list_item(d);
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let control = lp as HWND;

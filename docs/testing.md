@@ -43,6 +43,7 @@ Test page: `re-type/tests/manual/remote-client-emulator.html` (see its README). 
 | Ordinary text box, scancode rule: same text, characters missing from the US layout sent as Unicode | pass | pass |
 | Settings, "Input modes" page: list, Add, mode change (layout disabled for paste), save to `settings.json` | pass | pass |
 | Settings closed without saving: `settings.json` unchanged | pass | pass |
+| Templates and Input modes lists: name or title only, switched-off entries grayed out (light and dark theme), ticking Enabled updates the row at once | pass | pass |
 
 (1) In the Windows 10 virtual machine Microsoft Edge starts but never opens a window (also with a new profile, without GPU and when started from the shell), so the browser cases ran only on Windows 11. The keystroke path itself (scancodes, Shift, fallback) was checked on Windows 10 in the text box.
 
